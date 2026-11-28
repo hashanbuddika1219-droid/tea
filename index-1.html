@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Production Monitor</title>
+<meta name="theme-color" content="#14532d"><link rel="manifest" href="manifest.json">
+<style>
+:root{--g:#14532d;--bg:#f1f3f2;--c:#fff;--t:#17201b;--m:#5d6a63;--l:#d8ded9}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--t);font:16px/1.4 system-ui,sans-serif;padding-bottom:84px}
+header{background:var(--g);color:#fff;padding:14px 16px;font-weight:700;font-size:18px}
+main{max-width:900px;margin:auto;padding:12px}
+nav{position:fixed;bottom:0;left:0;right:0;display:flex;background:#fff;border-top:1px solid var(--l)}
+nav button{flex:1;border:0;background:none;padding:16px 2px;font-size:13px;color:var(--m)}
+nav button.on{color:var(--g);font-weight:700;box-shadow:inset 0 3px var(--g)}
+.card{background:var(--c);border:1px solid var(--l);border-radius:12px;padding:12px;margin-bottom:12px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:8px;margin-bottom:12px}
+.stat{background:var(--c);border:1px solid var(--l);border-radius:12px;padding:10px}
+.stat b{display:block;font-size:22px;color:var(--g)}
+.stat span,small,.m{color:var(--m);font-size:13px}
+label{display:block;font-size:13px;color:var(--m);margin-top:8px}
+input,select,textarea{width:100%;font:inherit;padding:11px;border:1px solid var(--l);border-radius:8px;background:#fff;color:var(--t)}
+button{font:inherit;cursor:pointer}
+.btn{background:var(--g);color:#fff;border:0;border-radius:8px;padding:12px 16px;margin-top:10px;min-height:46px}
+.btn.alt{background:#fff;color:var(--g);border:1px solid var(--g)}
+.bin{background:#fff;color:#a11;border:1px solid #a11;border-radius:8px;padding:0 14px;margin-top:10px;min-height:46px;vertical-align:top}.bin svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+h3{margin:4px 0 6px;font-size:16px}
+.tag{font-size:12px;border:1px solid var(--g);color:var(--g);border-radius:20px;padding:1px 8px}
+.bar{height:8px;background:var(--l);border-radius:4px;overflow:hidden;margin:6px 0}
+.bar i{display:block;height:100%;background:var(--g)}
+#msg{position:fixed;left:12px;right:12px;bottom:70px;background:#17201b;color:#fff;border-radius:8px;padding:12px;display:none;z-index:5}
+</style>
+</head>
+<body>
+<header><span id="co">Production Monitor</span> <small id="sync" style="color:#cfe3d5">Connecting…</small></header>
+<main id="main"></main>
+<nav id="nav"></nav>
+<div id="msg" role="status"></div>
+<script id="calc">
+const num=v=>{const n=Number(v);return Number.isFinite(n)&&n>0?n:0};
+// IC, Pack & Ready and MC Short are summed separately and never added together.
+function totals(order,reports){
+  let ic=num(order.openIc),packed=num(order.openPacked),short=num(order.openShort);
+  for(const r of reports)for(const e of r.entries||[])if(e.orderId===order.id){ic+=num(e.ic);packed+=num(e.packed);short+=num(e.short)}
+  return{ic,packed,short};
+}
+function orderCalc(order,reports,basis){
+  const t=totals(order,reports),qty=num(order.qtyMc),done=t.packed;
+  let status="Pending";
+  if(order.onHold)status="On Hold";
+  else if(order.doneDate)status="Completed";
+  else if(order.prodDone&&!(qty&&t.packed>=qty))status="Production Completed";
+  else if(qty&&t.packed>=qty)status="Packing Completed";
+  else if(t.ic||t.packed)status="In Progress";
+  return{...t,qty,balance:order.prodDone||order.doneDate?0:Math.max(qty-done,0),over:Math.max(done-qty,0),pct:qty?Math.round(done/qty*1000)/10:0,
+    orderTb:qty*num(order.tbPerMc),packedTb:t.packed*num(order.tbPerMc),status};
+}
+function range(kind,today,from,to){
+  const d=new Date(today+"T00:00:00Z"),iso=x=>x.toISOString().slice(0,10),back=n=>iso(new Date(d-n*864e5));
+  if(kind==="Yesterday")return[back(1),back(1)];
+  if(kind==="Week")return[back((d.getUTCDay()+6)%7),today];
+  if(kind==="Month")return[today.slice(0,8)+"01",today];
+  if(kind==="Custom")return[from||"0000-01-01",to||"9999-12-31"];
+  return[today,today];
+}
+// IC against packed MC, only when the order says how many IC fill one MC
+function icLines(o,c){
+  const per=num(o.icPerMc),n=v=>v.toLocaleString("en-US");
+  if(!per)return[];
+  const rest=c.ic-c.packed*per;
+  return[`1 MC = ${n(per)} IC`,`MC possible from IC : ${n(Math.floor(c.ic/per))} MC`,rest>=0?`Unpacked IC : ${n(rest)} IC`:"Unpacked IC : IC figures incomplete",`IC still needed for balance : ${n(Math.max(c.balance*per-Math.max(rest,0),0))} IC`];
+}
+function statusText(o,c){
+  const n=v=>v.toLocaleString("en-US"),tb=num(o.tbPerMc);
+  const t=v=>tb?`${n(v*tb)} TB`:"TB/MC not set";
+  const L=[`~${o.productName}~`,`O/No : ${o.orderNo}`,
+    `Order ප්‍රමාණය : ${n(c.qty)} MC`,
+    `Pack කර අවසන් : ${n(c.packed)} MC ✅`,
+    `නිෂ්පාදනය අවසන් : ${n(c.packed)} MC`,
+    `තව නිෂ්පාදනයට ඉතිරි : ${n(c.balance)} MC`,
+    `Order Tea Bags : ${t(c.qty)}`,
+    `Balance Tea Bags : ${t(c.balance)}`];
+  if(c.ic)L.push(`IC production : ${n(c.ic)}`);
+  L.push(...icLines(o,c));
+  if(c.short)L.push(`MC short : ${n(c.short)}`);
+  if(o.prodDone||o.doneDate||!c.balance)L.push("Production completed ☑️");
+  if(o.onHold)L.push("On hold");
+  return L.join("\n");
+}
+</script>
+<script type="module">
+import {initializeApp} from "https://www.gstatic.com/firebasejs/13.3.0/firebase-app.js";
+import {getAuth,onAuthStateChanged,signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut} from "https://www.gstatic.com/firebasejs/13.3.0/firebase-auth.js";
+import {initializeFirestore,persistentLocalCache,persistentMultipleTabManager,collection,doc,setDoc,deleteDoc,onSnapshot} from "https://www.gstatic.com/firebasejs/13.3.0/firebase-firestore.js";
+// Web config is public by design; access is controlled by firestore.rules.
+const app=initializeApp({apiKey:"AIzaSyDG0eY18ZdIje673WH9HxaO2lPQre7Ae78",authDomain:"new-job-bb20c.firebaseapp.com",projectId:"new-job-bb20c",storageBucket:"new-job-bb20c.firebasestorage.app",messagingSenderId:"69088618531",appId:"1:69088618531:web:372b496b11872e68f7e996"});
+const auth=getAuth(app);
+const fs=initializeFirestore(app,{localCache:persistentLocalCache({tabManager:persistentMultipleTabManager()})});
+const $=s=>document.querySelector(s),main=$("#main");
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmt=n=>Number(n||0).toLocaleString("en-US");
+const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,10)};
+const S={products:[],orders:[],reports:[],settings:{},tab:"Home",period:"Today",from:"",to:"",q:"",hd:"",form:null,edit:null};
+let me=null,loaded=new Set(),timer,subs=[];
+const isAdmin=()=>me?.role==="admin",canReport=()=>isAdmin()||me?.role==="supervisor";
+const failed=()=>{try{return JSON.parse(localStorage.getItem("failed")||"[]")}catch(e){return[]}};
+const basis=()=>S.settings.basis||"packed";
+const logReps=()=>S.orders.flatMap(o=>(o.log||[]).map(x=>({date:x.date,entries:[{orderId:o.id,packed:x.mc}]})));
+const allReps=()=>[...S.reports,...logReps()];
+const calc=o=>orderCalc(o,allReps(),basis());
+const ready=()=>me&&loaded.size===4;
+function say(t){const m=$("#msg");m.textContent=t;m.style.display="block";clearTimeout(timer);timer=setTimeout(()=>m.style.display="none",4500)}
+async function save(path,data){
+  if(!ready()){say("Not saved: not connected yet.");return false}
+  const write=setDoc(doc(fs,path),data).then(()=>"ok",e=>{
+    try{localStorage.setItem("failed",JSON.stringify([...failed(),{path,data,error:e.code,at:Date.now()}]))}catch(_){}
+    alert("NOT saved to server ("+e.code+"). A copy is kept on this phone; use Settings > Download backup.");return"fail"});
+  // offline writes stay queued by Firestore until the connection returns
+  const r=await Promise.race([write,new Promise(done=>setTimeout(()=>done("queued"),2500))]);
+  if(r==="fail")return false;
+  say(r==="ok"?"Saved":"Saved on this phone. It will sync when online.");return true;
+}
+const newId=p=>p+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const field=(id,label,val,type="text",extra="")=>`<label for="${id}">${label}</label><input id="${id}" type="${type}" value="${esc(val)}" ${extra}>`;
+const opts=(list,sel)=>list.map(([v,t])=>`<option value="${esc(v)}" ${v===sel?"selected":""}>${esc(t)}</option>`).join("");
+const stat=(n,l)=>`<div class="stat"><b>${fmt(n)}</b><span>${l}</span></div>`;
+
+const V={
+Home(){
+  const [a,b]=range(S.period,today(),S.from,S.to);
+  const reps=allReps().filter(r=>r.date>=a&&r.date<=b);
+  let ic=0,pk=0,sh=0,tb=0;
+  for(const r of reps)for(const e of r.entries||[]){const o=S.orders.find(x=>x.id===e.orderId);ic+=num(e.ic);pk+=num(e.packed);sh+=num(e.short);tb+=num(e.packed)*num(o?.tbPerMc)}
+  const all=S.orders.map(o=>[o,calc(o)]),active=all.filter(([,c])=>c.status!=="Completed"),count=s=>all.filter(([,c])=>c.status===s).length;
+  const sum=k=>active.reduce((n,[,c])=>n+c[k],0);
+  return `<div class="card"><label for="period">Production period</label><select id="period">${opts(["Today","Yesterday","Week","Month","Custom"].map(x=>[x,{Week:"This Week",Month:"This Month",Custom:"Custom Date Range"}[x]||x]),S.period)}</select>
+  ${S.period==="Custom"?`<div class="two"><div>${field("from","From",S.from,"date")}</div><div>${field("to","To",S.to,"date")}</div></div>`:""}</div>
+  <h3>Production in period</h3><div class="grid">${stat(ic,"IC Production (IC)")}${stat(pk,"Pack &amp; Ready (MC)")}${stat(sh,"MC Short")}${stat(tb,"Tea Bags packed")}</div>
+  <h3>Open orders (all dates)</h3><div class="grid">${stat(active.length,"Active orders")}${stat(sum("qty"),"Order quantity (MC)")}${stat(sum("ic"),"IC produced (IC)")}${stat(sum("packed"),"Packed &amp; Ready (MC)")}${stat(sum("balance"),"Balance (MC)")}${stat(sum("orderTb"),"Order Tea Bags")}${stat(count("Pending"),"Pending")}${stat(count("In Progress"),"In Progress")}${stat(count("Completed"),"Completed")}</div>`;
+},
+Orders(){
+  const o=S.orders.find(x=>x.id===S.edit)||{};
+  const form=`<div class="card"><h3>${S.edit?"Edit order":"New order"}</h3>
+  ${field("ono","Order number (O/No)",o.orderNo||"")}
+  ${field("pname","Product name",o.productName||"","text",'list="plist"')}<datalist id="plist">${S.products.map(p=>`<option value="${esc(p.name)}">`).join("")}</datalist>
+  ${field("tb","1 MC = Tea Bags කීයද?",o.tbPerMc||"","number",'min="1" step="1" inputmode="numeric"')}${field("qty","මුළු Order ප්‍රමාණය (MC)",o.qtyMc||"","number",'min="1" step="any" inputmode="decimal"')}
+  ${field("icm","1 MC = IC කීයද? (අවශ්‍ය නම්)",o.icPerMc||"","number",'min="1" step="1" inputmode="numeric"')}
+  <p id="otb" class="m"></p>
+  <details ${S.edit?"open":""}><summary>වෙනත් විස්තර (අවශ්‍ය නම්)</summary>${field("bag","Tea bag type",o.bagType||"")}
+  <div class="two"><div>${field("start","Start date",o.startDate||today(),"date")}</div><div>${field("due","Expected completion",o.dueDate||"","date")}</div></div>
+  <div class="two"><div>${field("done","Actual completion",o.doneDate||"","date")}</div><div><label for="hold">On hold</label><select id="hold">${opts([["","No"],["1","Yes"]],o.onHold?"1":"")}</select></div></div>
+  <div class="two"><div>${field("opk","Already packed before app (MC)",o.openPacked||"","number",'min="0"')}</div><div>${field("oic","Already IC before app",o.openIc||"","number",'min="0"')}</div></div>
+  <div class="two"><div>${field("osh","MC Short before app",o.openShort||"","number",'min="0"')}</div><div><label for="pdone">Production completed</label><select id="pdone">${opts([["","No"],["1","Yes (even if short)"]],o.prodDone?"1":"")}</select></div></div>
+  </details>
+  <button class="btn" data-a="saveOrder">Save order</button> ${S.edit?'<button class="btn alt" data-a="cancel">Cancel</button>':""}</div>`;
+  return (isAdmin()?form:"")+S.orders.map(x=>{const c=calc(x),late=x.dueDate&&x.dueDate<today()&&c.balance>0;return `<div class="card"><h3>${esc(x.orderNo)} · ${esc(x.productName)}</h3><span class="tag">${c.status}</span> ${late?'<span class="tag" style="color:#a11;border-color:#a11">Delayed</span>':""}
+  <div class="bar"><i style="width:${Math.min(c.pct,100)}%"></i></div>
+  <div>Order ${fmt(c.qty)} · IC ${fmt(c.ic)} (IC) · Packed ${fmt(c.packed)} · Short ${fmt(c.short)}</div><div><b>Balance ${fmt(c.balance)} MC</b> (${c.pct}%)${c.over?` · Over ${fmt(c.over)}`:""}</div><small>${fmt(c.orderTb)} TB ordered · ${fmt(c.packedTb)} TB packed</small>${isAdmin()?`<br><button class="btn alt" data-a="editOrder" data-id="${esc(x.id)}">Edit</button>`:""}</div>`}).join("");
+},
+Report(){
+  if(!canReport())return `<div class="card">Your role can view reports in History, but not enter them.</div>`;
+  if(!S.orders.length)return `<div class="card">Add an order in <b>Orders</b> first.</div>`;
+  const f=S.form||(S.form=openForm(today(),"Day"));
+  return `<div class="card"><h3>Daily production report</h3><div class="two"><div>${field("rdate","Date",f.date,"date")}</div><div><label for="shift">Shift</label><select id="shift">${opts([["Day","Day"],["Night","Night"]],f.shift)}</select></div></div>
+  ${field("sup","Supervisor name",f.supervisor,"text","readonly")}${field("emp","Employee ID",f.empId,"text","readonly")}
+  ${f.createdAt?`<small>Saved report. Created ${esc(new Date(f.createdAt).toLocaleString())}; last updated ${esc(new Date(f.updatedAt).toLocaleString())}.</small>`:"<small>New report</small>"}</div>
+  <p class="m">Enter only what was produced in this shift, not running totals.</p>
+  ${f.entries.map((e,i)=>`<div class="card" data-i="${i}"><label>Order</label><select data-k="orderId" aria-label="Order">${opts([["","Select order"],...S.orders.map(o=>[o.id,`${o.orderNo} · ${o.productName}`])],e.orderId)}</select>
+  <div class="two">${[["ic","IC Production (IC)"],["packed","Pack &amp; Ready (MC)"],["short","MC Short"]].map(([k,l])=>`<div><label>${l}</label><input data-k="${k}" aria-label="${l}" type="number" min="0" step="any" inputmode="decimal" value="${esc(e[k])}"></div>`).join("")}</div>
+  <label>Remarks</label><input data-k="remarks" aria-label="Remarks" value="${esc(e.remarks)}"><p class="preview m"></p><button class="btn alt" data-a="removeEntry">Remove</button></div>`).join("")}
+  <button class="btn alt" data-a="addEntry">+ Add order</button> <button class="btn" data-a="saveReport">Save report</button>
+  <div class="card" id="daytot" style="margin-top:12px"></div>`;
+},
+History(){
+  return `<div class="card">${field("q","Search order, product, supervisor or date",S.q,"search")}<label for="hd">Select date</label><div class="two"><input id="hd" type="date" value="${esc(S.hd)}"><button class="btn alt" style="margin-top:0" data-a="clearDate">Show all dates</button></div></div><div id="list">${historyList()}</div>`;
+},
+Settings(){
+  return `<div class="card"><b>${esc(me.name)}</b> (${esc(me.empId)}) · ${esc(me.role)}<br><button class="btn alt" data-a="logout">Sign out</button></div>
+  ${isAdmin()?`<div class="card"><h3>Factory settings</h3>${field("company","Company / factory name",S.settings.company||"")}<button class="btn" data-a="saveSettings">Save settings</button></div>`:""}
+  <div class="card"><h3>Backup</h3>${failed().length?`<p>⚠️ ${failed().length} rejected save(s) are included in the backup.</p>`:""}<button class="btn alt" data-a="backup">Download backup</button>
+  ${isAdmin()?`<label for="imp">Import a backup file (adds missing records only)</label><input id="imp" type="file" accept=".json,application/json">`:""}</div>`;
+}};
+
+const findReport=(date,shift,uid)=>S.reports.find(r=>r.date===date&&r.shift===shift&&(r.uid||"")===uid);
+function openForm(date,shift,uid=me.uid){
+  const r=findReport(date,shift,uid);
+  if(r)return JSON.parse(JSON.stringify(r));
+  return{date,shift,supervisor:me.name,empId:me.empId,entries:[blank()]};
+}
+function blank(){return{orderId:"",ic:"",packed:"",short:"",remarks:""}}
+// saved reports plus quick entries made earlier, each with figures as they stood at that point
+function items(){
+  const rank={Day:0,Night:1};
+  const list=[...S.reports.map(r=>({...r,key:r.id,seq:r.date+(rank[r.shift]??1)})),
+    ...S.orders.flatMap(o=>(o.log||[]).map(x=>({key:"log"+x.at,seq:x.date+"2",date:x.date,at:x.at,orderId:o.id,entries:[{orderId:o.id,packed:x.mc}]})))];
+  return list.sort((a,b)=>b.seq.localeCompare(a.seq)||(b.at||0)-(a.at||0));
+}
+function lineText(r,e,all){
+  const o=S.orders.find(x=>x.id===e.orderId);if(!o)return"Order not found";
+  const upto=all.filter(x=>x.seq<r.seq||(x.seq===r.seq&&(x.at||0)<=(r.at||0)));
+  const c=orderCalc({...o,doneDate:"",prodDone:false},upto,"packed"),tb=num(o.tbPerMc),t=v=>tb?`${fmt(v*tb)} TB`:"TB/MC not set";
+  return[`~${o.productName}~`,`O/No : ${o.orderNo}`,`Order Qty : ${fmt(c.qty)} MC`,`Packed this shift : ${fmt(num(e.packed))} MC`,`Total Pack & Ready : ${fmt(c.packed)} MC ✅`,`Balance : ${fmt(c.balance)} MC`,`Balance Tea Bags : ${t(c.balance)}`,
+    ...(num(e.ic)?[`IC production : ${fmt(num(e.ic))} IC`]:[]),...(num(e.short)?[`MC short : ${fmt(num(e.short))}`]:[]),...(c.balance?[]:["Production completed ☑️"]),...(e.remarks?[`Remarks : ${e.remarks}`]:[])].join("\n");
+}
+function reportText(r){
+  const all=items();
+  return[`📅 ${r.date}${r.shift?" · "+r.shift+" shift":" · Quick entry"}`,...(r.supervisor?[`Supervisor : ${r.supervisor} (${r.empId})`]:[]),"",(r.entries||[]).map(e=>lineText(r,e,all)).join("\n\n")].join("\n");
+}
+function historyList(){
+  const q=S.q.toLowerCase();
+  const rows=items().filter(r=>(!S.hd||r.date===S.hd)&&(reportText(r)+" "+r.date).toLowerCase().includes(q));
+  const old=es=>(es||[]).map(e=>{const o=S.orders.find(x=>x.id===e.orderId);return `<div>${esc(o?o.orderNo:"?")}: IC ${fmt(e.ic)}, Packed ${fmt(e.packed)}, Short ${fmt(e.short)}</div>`}).join("");
+  return rows.map(r=>`<div class="card"><div style="white-space:pre-line">${esc(reportText(r))}</div>
+  ${(r.history||[]).length?`<details><summary>Previous versions (${r.history.length})</summary>${r.history.map(h=>`<small>${esc(new Date(h.updatedAt).toLocaleString())} · ${esc(h.supervisor)}</small>${old(h.entries)}`).join("<hr>")}</details>`:""}
+  <button class="btn alt" data-a="copyReport" data-id="${esc(r.key)}">Copy</button> ${r.shift?(isAdmin()||(canReport()&&r.uid===me.uid)?`<button class="btn alt" data-a="openReport" data-id="${esc(r.id)}">Open / correct</button>`:""):!isAdmin()?"":`<button class="bin" aria-label="Delete" data-a="removeLog" data-id="${esc(r.orderId)}" data-at="${esc(r.at)}"><svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`}${r.shift&&(isAdmin()||(canReport()&&r.uid===me.uid))?` <button class="bin" aria-label="Delete" data-a="deleteReport" data-id="${esc(r.id)}"><svg viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14M10 11v6M14 11v6"/></svg></button>`:""}</div>`).join("")||'<p class="m">No reports found.</p>';
+}
+function preview(){
+  const f=S.form;if(S.tab!=="Report"||!f||!$("#daytot"))return;
+  const mine=findReport(f.date,f.shift,f.createdAt?f.uid||"":me.uid),others=allReps().filter(r=>!r.id||r.id!==mine?.id),all=[...others,f];
+  document.querySelectorAll("[data-i]").forEach(card=>{
+    const e=f.entries[card.dataset.i],o=S.orders.find(x=>x.id===e.orderId),p=card.querySelector(".preview");
+    if(!o){p.textContent="";return}
+    const c=orderCalc(o,all,basis());
+    const tb=num(o.tbPerMc),t=v=>tb?`${fmt(v*tb)} TB`:"TB/MC not set",ic=num(e.ic);
+    p.style.whiteSpace="pre-line";
+    p.textContent=[`Order Qty : ${fmt(c.qty)} MC`,`Packed this shift : ${fmt(num(e.packed))} MC (${t(num(e.packed))})`,`Total Pack & Ready : ${fmt(c.packed)} MC`,`Balance : ${fmt(c.balance)} MC`,`Balance Tea Bags : ${t(c.balance)}`,`Completed : ${c.pct}%`,...(ic?[`IC production this shift : ${fmt(ic)} IC`]:[]),...icLines(o,c),...(c.over?[`⚠️ ${fmt(c.over)} MC over the order`]:[])].join("\n");
+  });
+  const s=k=>f.entries.reduce((n,e)=>n+num(e[k]),0);
+  $("#daytot").textContent=`Shift totals — IC ${fmt(s("ic"))} · Packed ${fmt(s("packed"))} · Short ${fmt(s("short"))}`;
+}
+function render(){
+  $("#co").textContent=S.settings.company||"Production Monitor";
+  $("#nav").innerHTML=["Home","Orders","Report","History","Settings"].map(t=>`<button data-tab="${t}" class="${t===S.tab?"on":""}">${t}</button>`).join("");
+  main.innerHTML=ready()?V[S.tab]():'<div class="card">Loading data… If this stays, open the app while signed in to Claude with internet on.</div>';
+  preview();
+}
+async function copy(t){try{await navigator.clipboard.writeText(t);say("Copied. Paste it in WhatsApp.")}catch(e){say("Copy blocked. Press and hold the text to copy.")}}
+const val=id=>$("#"+id).value.trim();
+const A={
+async removeLog(id,el){
+  if(!confirm("Delete this entry?"))return;
+  const {id:_,...data}=S.orders.find(x=>x.id===id);
+  if(await save("orders/"+id,{...data,log:(data.log||[]).filter(x=>String(x.at)!==el.dataset.at)}))render();
+},
+async deleteReport(id){
+  if(!ready())return say("Not deleted: not connected yet.");
+  if(!confirm("Delete this report? This cannot be undone."))return;
+  try{await deleteDoc(doc(fs,"reports/"+id));say("Deleted");if(S.form&&S.form.id===id)S.form=null;render()}catch(e){say("Delete failed ("+e.code+")")}
+},
+clearDate(){S.hd="";render()},
+copyReport(id){copy(items().filter(r=>r.key===id).map(reportText).join("\n\n"))},
+copyAll(){copy(S.orders.filter(o=>!o.doneDate).map(o=>statusText(o,calc(o))).join("\n\n"))},
+
+cancel(){S.edit=null;render()},
+editOrder(id){S.edit=id;render();scrollTo(0,0)},
+
+async saveOrder(){
+  const id=S.edit||newId("o"),name=val("pname"),tb=Number(val("tb")),no=val("ono"),q=num(val("qty"));
+  if(!no||!name||!q||!Number.isInteger(tb)||tb<=0)return say("O/No, product, 1 MC TB ගණන සහ Order ප්‍රමාණය දාන්න.");
+  const found=S.products.find(x=>x.name.toLowerCase()===name.toLowerCase()),p={id:found?found.id:newId("p"),name:found?found.name:name,tbPerMc:tb};
+  if(S.orders.some(o=>o.id!==id&&o.orderNo.toLowerCase()===no.toLowerCase()&&o.productId===p.id))return say("This order number already exists for this product.");
+  if(!found||found.tbPerMc!==tb){if(!await save("products/"+p.id,{name:p.name,tbPerMc:tb}))return}
+  const log=S.orders.find(x=>x.id===id)?.log||[];
+  const icm=Number(val("icm"));
+  if(!Number.isInteger(icm)||icm<0)return say("1 MC = IC ගණන පූර්ණ සංඛ්‍යාවක් දාන්න.");
+  if(await save("orders/"+id,{log,icPerMc:icm,orderNo:no,productId:p.id,productName:p.name,tbPerMc:p.tbPerMc,bagType:val("bag"),qtyMc:q,startDate:val("start"),dueDate:val("due"),doneDate:val("done"),onHold:!!val("hold"),openPacked:num(val("opk")),openIc:num(val("oic")),openShort:num(val("osh")),prodDone:!!val("pdone")})){S.edit=null;render()}
+},
+async saveSettings(){await save("settings/main",{company:val("company")});render()},
+addEntry(){S.form.entries.push(blank());render()},
+removeEntry(_,el){S.form.entries.splice(el.closest("[data-i]").dataset.i,1);render()},
+openReport(id){const r=S.reports.find(x=>x.id===id);S.form=openForm(r.date,r.shift,r.uid||"");S.tab="Report";render();scrollTo(0,0)},
+async saveReport(){
+  const f=S.form;
+  if(!f.date||!f.supervisor.trim()||!f.empId.trim())return say("Enter date, supervisor name and employee ID.");
+  if(!f.entries.length||f.entries.some(e=>!e.orderId))return say("Select an order for every entry.");
+  if(new Set(f.entries.map(e=>e.orderId)).size!==f.entries.length)return say("The same order is entered twice.");
+  if(f.entries.some(e=>[e.ic,e.packed,e.short].some(v=>v!==""&&!(Number(v)>=0))))return say("Figures cannot be negative.");
+  const old=findReport(f.date,f.shift,f.createdAt?f.uid||"":me.uid),id=old?old.id:`${f.date}_${f.shift}_${me.uid}`,now=Date.now();
+  if(old&&old.updatedAt!==f.updatedAt)return say("A saved report for this date and shift exists or has changed. Reopen it from History.");
+  const history=old?[{updatedAt:old.updatedAt,supervisor:old.supervisor,entries:old.entries},...(old.history||[])].slice(0,20):[];
+  const doc={uid:old?old.uid||"":me.uid,date:f.date,shift:f.shift,supervisor:old?old.supervisor:me.name,empId:old?old.empId:me.empId,entries:f.entries,createdAt:old?old.createdAt:now,updatedAt:now,history};
+  if(await save("reports/"+id,doc)){S.form={...JSON.parse(JSON.stringify(doc)),id};render()}
+},
+backup(){
+  const a=document.createElement("a");
+  a.href=URL.createObjectURL(new Blob([JSON.stringify({products:S.products,orders:S.orders,reports:S.reports,settings:S.settings,rejected:failed()},null,2)],{type:"application/json"}));
+  a.download=`production-backup-${today()}.json`;a.click();
+},
+logout(){signOut(auth).then(()=>location.reload())},
+async login(){
+  try{await signInWithEmailAndPassword(auth,val("email"),$("#pass").value)}catch(e){say("Sign in failed ("+e.code+")")}
+},
+showSignup(){signupScreen()},
+showLogin(){loginScreen()},
+async signup(){
+  const name=val("sname"),emp=val("semp"),email=val("email"),pw=$("#pass").value;
+  if(!name||!email||pw.length<6)return say("නම, email දාන්න. Password අකුරු 6ක් හෝ වැඩි විය යුතුයි.");
+  let cred;
+  try{cred=await createUserWithEmailAndPassword(auth,email,pw)}catch(e){return say("Create account failed ("+e.code+")")}
+  try{await setDoc(doc(fs,"users/"+cred.user.uid),{name,empId:emp,role:"admin",active:true,email})}
+  catch(e){say("Account created, but profile not saved ("+e.code+"). Check security rules.")}
+}};
+$("#nav").onclick=e=>{const t=e.target.dataset.tab;if(t){S.tab=t;S.edit=null;render();scrollTo(0,0)}};
+main.onclick=e=>{const b=e.target.closest("[data-a]");if(b)A[b.dataset.a](b.dataset.id,b)};
+main.oninput=e=>{
+  if(e.target.id==="tb"||e.target.id==="qty"){const n=num($("#tb")?.value)*num($("#qty")?.value);if($("#otb"))$("#otb").textContent=n?`මුළු Tea Bags : ${fmt(n)}`:""}
+  const t=e.target,card=t.closest("[data-i]");
+  if(card&&t.dataset.k){S.form.entries[card.dataset.i][t.dataset.k]=t.value;preview()}
+  else if(t.id==="sup")S.form.supervisor=t.value;
+  else if(t.id==="emp")S.form.empId=t.value;
+  else if(t.id==="q"){S.q=t.value;$("#list").innerHTML=historyList()}
+  else if(t.id==="hd"){S.hd=t.value;$("#list").innerHTML=historyList()}
+};
+async function importFile(file){
+  try{
+    const data=JSON.parse(await file.text());let n=0;
+    for(const k of ["products","orders","reports"])for(const {id,...d} of data[k]||[]){
+      if(!id||S[k].some(x=>x.id===id))continue;
+      if(!await save(k+"/"+id,k==="reports"?{...d,uid:d.uid||""}:d))return;
+      n++;
+    }
+    say(n+" records imported");
+  }catch(e){say("Could not read that backup file.")}
+}
+main.onchange=e=>{
+  const t=e.target;
+  if(t.id==="imp"&&t.files[0])return importFile(t.files[0]);
+  if(["period","from","to"].includes(t.id)){S[t.id]=t.value;render()}
+  if(t.id==="rdate"||t.id==="shift"){
+    const f=S.form,date=t.id==="rdate"?t.value:f.date,shift=t.id==="shift"?t.value:f.shift;
+    const saved=findReport(date,shift,me.uid);
+    // keep unsaved typing when moving to an empty slot; load the saved report otherwise
+    S.form=saved||f.createdAt?openForm(date,shift):{...f,date,shift};render();
+  }
+};
+function loginScreen(){screen(`<h3>Sign in</h3>${field("email","Email","","email")}${field("pass","Password","","password")}<button class="btn" data-a="login">Sign in</button> <button class="btn alt" data-a="showSignup">Create account</button>`)}
+function signupScreen(){screen(`<h3>Create account</h3>${field("sname","Name","")}${field("semp","Employee ID","")}${field("email","Email","","email")}${field("pass","Password (6+ characters)","","password")}<button class="btn" data-a="signup">Create account</button> <button class="btn alt" data-a="showLogin">Back to sign in</button>`)}
+function screen(html){$("#nav").innerHTML="";main.innerHTML=`<div class="card">${html}</div>`}
+function listen(){
+  const meta={};
+  const status=()=>{const m=Object.values(meta);$("#sync").textContent=!navigator.onLine?"Offline":m.some(x=>x.hasPendingWrites)?"Waiting to sync…":m.some(x=>x.fromCache)?"Not confirmed online":"Synced"};
+  const refresh=first=>{if(first||S.tab==="Home"||!main.contains(document.activeElement))render()};
+  const got=(key,snap)=>{const first=!ready();meta[key]=snap.metadata;loaded.add(key);status();refresh(first)};
+  const fail=e=>{$("#sync").textContent="Error: "+e.code;main.innerHTML='<div class="card"><b>Could not read data</b><br>'+esc(e.code)+'<br><small>'+esc(e.message)+'</small></div>'};
+  const opt={includeMetadataChanges:true};
+  for(const k of ["products","orders","reports"])subs.push(onSnapshot(collection(fs,k),opt,s=>{S[k]=s.docs.map(d=>({...d.data(),id:d.id}));got(k,s)},fail));
+  subs.push(onSnapshot(doc(fs,"settings/main"),opt,s=>{S.settings=s.exists()?s.data():{};got("settings",s)},fail));
+  render();
+}
+onAuthStateChanged(auth,user=>{
+  subs.forEach(u=>u());subs=[];loaded=new Set();me=null;
+  if(!user){$("#sync").textContent="";loginScreen();return}
+  screen("Loading…");let started=false;
+  subs.push(onSnapshot(doc(fs,"users/"+user.uid),s=>{
+    const p=s.exists()?s.data():null;
+    if(!p||p.active!==true){me=null;screen(`This account has no active profile yet. Ask the admin to create <b>users/${esc(user.uid)}</b>.<br><button class="btn alt" data-a="logout">Sign out</button>`);return}
+    me={...p,uid:user.uid};
+    if(!started){started=true;listen()}else render();
+  },e=>screen("Could not load your profile ("+esc(e.code)+"). Check the security rules.")));
+});
+if("serviceWorker" in navigator)navigator.serviceWorker.register("sw.js");
+</script>
+</body>
+</html>
